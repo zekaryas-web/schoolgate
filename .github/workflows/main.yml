@@ -52,22 +52,79 @@ jobs:
               '{appId:$id, appName:$name, webDir:"www", server:{url:$url, cleartext:false, allowNavigation:["*"]}, android:{allowMixedContent:false}}' \
               > capacitor.config.json
           else
-            echo "APP_URL is not set. Building an app that asks for the server address on first start."
+            echo "APP_URL is not set. Building an app with automatic local URL discovery and manual fallback."
             cat > www/index.html <<'HTML'
           <!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>School Gate</title>
           <style>body{font:16px/1.5 system-ui,sans-serif;background:#14213d;color:#f1efe6;margin:0;padding:24px;display:grid;place-items:center;min-height:100vh}
-          form{max-width:420px;width:100%}input,button{font:inherit;width:100%;padding:12px;border-radius:8px;border:0;margin-top:10px}
-          button{background:#f2b705;color:#14213d;font-weight:700}</style></head>
-          <body><form id="f"><h1>School Gate</h1><p>Enter your school server address. It must start with https://</p>
-          <input id="u" type="url" placeholder="https://your-school.example/school-gate/gate.php" required>
-          <button>Open</button><p id="m"></p></form>
+          .box{max-width:420px;width:100%}input,button{font:inherit;width:100%;padding:12px;border-radius:8px;border:0;margin-top:10px;box-sizing:border-box}
+          button{background:#f2b705;color:#14213d;font-weight:700;cursor:pointer}
+          .sec{background:#24355a;color:#f1efe6;font-weight:600}
+          #m{color:#ffd166;min-height:1.5em;margin-top:12px;word-break:break-word}</style></head>
+          <body><div class="box"><h1>School Gate</h1><p id="status">Finding server address...</p>
+          <button id="rescan" class="sec" type="button">Scan Again</button>
+          <form id="f"><p>Or enter your school server address manually (must start with https://):</p>
+          <input id="u" type="url" placeholder="https://10.36.209.60/school/gate.php" required>
+          <button type="submit">Open</button></form><p id="m"></p></div>
           <script>
-          var k="schoolGateUrl",s=localStorage.getItem(k);
-          if(s){location.replace(s)}
+          var k="schoolGateUrl",path="/school/gate.php",subnet="10.36.209.",priorityHost="10.36.209.60";
+          var statusEl=document.getElementById("status"),msgEl=document.getElementById("m");
+
+          function probe(url,ms){
+            return new Promise(function(resolve){
+              var img=new Image(),done=false;
+              var t=setTimeout(function(){if(!done){done=true;img.src="";resolve(false)}},ms);
+              img.onload=function(){if(!done){done=true;clearTimeout(t);resolve(true)}};
+              img.onerror=function(){if(!done){done=true;clearTimeout(t);resolve(true)}};
+              img.src=url+(url.indexOf("?")>-1?"&":"?")+"_t="+Date.now();
+            });
+          }
+
+          async function scanPool(urls,concurrency,ms){
+            var idx=0,found=null;
+            async function worker(){
+              while(!found && idx<urls.length){
+                var candidate=urls[idx++];
+                statusEl.textContent="Checking "+candidate+" ...";
+                if(await probe(candidate,ms)){found=candidate;return}
+              }
+            }
+            var workers=[];
+            for(var i=0;i<concurrency;i++)workers.push(worker());
+            await Promise.all(workers);
+            return found;
+          }
+
+          async function autoDiscover(){
+            msgEl.textContent="";
+            var saved=localStorage.getItem(k);
+            if(saved && saved.indexOf("https://")===0){
+              statusEl.textContent="Checking saved address "+saved+" ...";
+              if(await probe(saved,1200)){location.replace(saved);return}
+            }
+
+            var list=["https://"+priorityHost+path];
+            for(var i=1;i<=254;i++){
+              var ip=subnet+i;
+              if(ip!==priorityHost)list.push("https://"+ip+path);
+            }
+
+            var hit=await scanPool(list,24,700);
+            if(hit){
+              localStorage.setItem(k,hit);
+              location.replace(hit);
+            }else{
+              statusEl.textContent="Could not auto-detect server on "+subnet+"0/24.";
+              msgEl.textContent="Enter the server URL below or tap Scan Again.";
+            }
+          }
+
+          document.getElementById("rescan").onclick=function(){autoDiscover()};
           document.getElementById("f").onsubmit=function(e){e.preventDefault();
             var v=document.getElementById("u").value.trim();
-            if(v.indexOf("https://")!==0){document.getElementById("m").textContent="The address must start with https://";return}
+            if(v.indexOf("https://")!==0){msgEl.textContent="The address must start with https://";return}
             localStorage.setItem(k,v);location.replace(v)};
+
+          autoDiscover();
           </script></body></html>
           HTML
             jq -n --arg id "$APP_ID" --arg name "$APP_NAME" \
