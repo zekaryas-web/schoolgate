@@ -1,0 +1,241 @@
+name: Build School Gate APK
+
+on:
+  workflow_dispatch:
+  push:
+    paths: ['.github/workflows/main.yml']
+
+env:
+  # Address the app opens. A repository variable named APP_URL overrides it.
+  APP_URL: ${{ vars.APP_URL || 'https://10.36.209.60/school/gate.php' }}
+  # For a self-made certificate: the fingerprint the app shows on first start.
+  CERT_SHA256: ${{ vars.CERT_SHA256 || '' }}
+
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v5
+        with:
+          gradle-version: '8.7'
+
+      - name: Create the Android project
+        run: |
+          mkdir -p app/src/main/java/com/schoolgate/app app/src/main/res/values
+
+          cat > settings.gradle <<'EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          rootProject.name = 'SchoolGate'
+          include ':app'
+          EOF
+
+          cat > app/build.gradle <<'EOF'
+          plugins { id 'com.android.application' version '8.5.2' }
+          android {
+              namespace 'com.schoolgate.app'
+              compileSdk 34
+              defaultConfig {
+                  applicationId 'com.schoolgate.app'
+                  minSdk 24
+                  targetSdk 34
+                  versionCode 1
+                  versionName '1.0'
+              }
+              compileOptions {
+                  sourceCompatibility JavaVersion.VERSION_17
+                  targetCompatibility JavaVersion.VERSION_17
+              }
+          }
+          EOF
+
+          cat > app/src/main/res/values/config.xml <<EOF
+          <resources>
+              <string name="app_url" translatable="false">${APP_URL}</string>
+              <string name="cert_sha256" translatable="false">${CERT_SHA256}</string>
+          </resources>
+          EOF
+
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.INTERNET" />
+              <uses-permission android:name="android.permission.CAMERA" />
+              <uses-permission android:name="android.permission.NFC" />
+              <uses-permission android:name="android.permission.VIBRATE" />
+              <uses-feature android:name="android.hardware.camera" android:required="false" />
+              <uses-feature android:name="android.hardware.nfc" android:required="false" />
+              <application android:label="School Gate" android:allowBackup="false"
+                  android:theme="@android:style/Theme.Material.Light.NoActionBar">
+                  <activity android:name=".MainActivity" android:exported="true"
+                      android:configChanges="orientation|screenSize|keyboardHidden">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          EOF
+
+          cat > app/src/main/java/com/schoolgate/app/MainActivity.java <<'EOF'
+          package com.schoolgate.app;
+
+          import android.Manifest;
+          import android.app.Activity;
+          import android.app.AlertDialog;
+          import android.content.pm.PackageManager;
+          import android.net.Uri;
+          import android.net.http.SslCertificate;
+          import android.net.http.SslError;
+          import android.nfc.NdefMessage;
+          import android.nfc.NdefRecord;
+          import android.nfc.NfcAdapter;
+          import android.nfc.Tag;
+          import android.nfc.tech.Ndef;
+          import android.os.Bundle;
+          import android.webkit.*;
+          import org.json.JSONObject;
+          import java.nio.charset.StandardCharsets;
+          import java.security.MessageDigest;
+          import java.util.Arrays;
+
+          public class MainActivity extends Activity {
+              private WebView web;
+              private NfcAdapter nfc;
+              private boolean wantNfc, resumed, certShown;
+              private Uri home;
+
+              @Override protected void onCreate(Bundle state) {
+                  super.onCreate(state);
+                  home = Uri.parse(getString(R.string.app_url));
+                  nfc = NfcAdapter.getDefaultAdapter(this);
+                  web = new WebView(this);
+                  setContentView(web);
+                  WebSettings s = web.getSettings();
+                  s.setJavaScriptEnabled(true);
+                  s.setDomStorageEnabled(true);
+                  s.setMediaPlaybackRequiresUserGesture(false);
+                  web.addJavascriptInterface(new Bridge(), "AndroidNfc");
+                  web.setWebChromeClient(new WebChromeClient() {
+                      @Override public void onPermissionRequest(PermissionRequest r) {
+                          runOnUiThread(() -> {
+                              if (ours(r.getOrigin())) r.grant(new String[]{PermissionRequest.RESOURCE_VIDEO_CAPTURE});
+                              else r.deny();
+                          });
+                      }
+                  });
+                  web.setWebViewClient(new WebViewClient() {
+                      // Stay on the school server, so no other site can use the NFC reader.
+                      @Override public boolean shouldOverrideUrlLoading(WebView v, WebResourceRequest r) {
+                          return !ours(r.getUrl());
+                      }
+                      @Override public void onReceivedSslError(WebView v, SslErrorHandler h, SslError e) {
+                          String print = fingerprint(e.getCertificate());
+                          String saved = getString(R.string.cert_sha256).replace(":", "").trim();
+                          if (ours(Uri.parse(e.getUrl())) && !print.isEmpty() && print.equalsIgnoreCase(saved)) {
+                              h.proceed();
+                              return;
+                          }
+                          h.cancel();
+                          if (!certShown) {
+                              certShown = true;
+                              new AlertDialog.Builder(MainActivity.this)
+                                  .setTitle("Certificate not trusted")
+                                  .setMessage("Check that this matches your server, then save it as CERT_SHA256 and build again:\n\n" + print)
+                                  .setPositiveButton("OK", null).show();
+                          }
+                      }
+                  });
+                  if (checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED)
+                      requestPermissions(new String[]{Manifest.permission.CAMERA}, 1);
+                  else web.loadUrl(home.toString());
+              }
+
+              @Override public void onRequestPermissionsResult(int code, String[] p, int[] r) {
+                  web.loadUrl(home.toString());
+              }
+
+              private boolean ours(Uri u) {
+                  return "https".equals(u.getScheme()) && home.getHost().equals(u.getHost()) && home.getPort() == u.getPort();
+              }
+
+              private static String fingerprint(SslCertificate c) {
+                  try {
+                      byte[] der = SslCertificate.saveState(c).getByteArray("x509-certificate");
+                      return hex(MessageDigest.getInstance("SHA-256").digest(der));
+                  } catch (Exception ex) {
+                      return "";
+                  }
+              }
+
+              private static String hex(byte[] b) {
+                  StringBuilder s = new StringBuilder();
+                  for (byte x : b) s.append(String.format("%02X", x & 0xff));
+                  return s.toString();
+              }
+
+              private void reader(boolean on) {
+                  if (nfc == null) return;
+                  if (on) nfc.enableReaderMode(this, this::onTag, NfcAdapter.FLAG_READER_NFC_A | NfcAdapter.FLAG_READER_NFC_B
+                          | NfcAdapter.FLAG_READER_NFC_F | NfcAdapter.FLAG_READER_NFC_V, null);
+                  else nfc.disableReaderMode(this);
+              }
+
+              // Use the text written on the card if there is one, otherwise its serial number.
+              private void onTag(Tag tag) {
+                  String code = "";
+                  Ndef ndef = Ndef.get(tag);
+                  NdefMessage m = ndef == null ? null : ndef.getCachedNdefMessage();
+                  if (m != null) {
+                      for (NdefRecord r : m.getRecords()) {
+                          byte[] p = r.getPayload();
+                          if (r.getTnf() == NdefRecord.TNF_WELL_KNOWN && Arrays.equals(r.getType(), NdefRecord.RTD_TEXT) && p.length > 0) {
+                              int skip = 1 + (p[0] & 0x3f);
+                              if (p.length > skip)
+                                  code = new String(p, skip, p.length - skip,
+                                          (p[0] & 0x80) == 0 ? StandardCharsets.UTF_8 : StandardCharsets.UTF_16).trim();
+                              break;
+                          }
+                      }
+                  }
+                  if (code.isEmpty()) code = hex(tag.getId());
+                  final String js = "window.onNativeNfc && window.onNativeNfc(" + JSONObject.quote(code) + ")";
+                  runOnUiThread(() -> web.evaluateJavascript(js, null));
+              }
+
+              @Override protected void onResume() {
+                  super.onResume();
+                  resumed = true;
+                  if (wantNfc) reader(true);
+              }
+
+              @Override protected void onPause() {
+                  resumed = false;
+                  reader(false);
+                  super.onPause();
+              }
+
+              @Override public void onBackPressed() {
+                  if (web.canGoBack()) web.goBack(); else super.onBackPressed();
+              }
+
+              class Bridge {
+                  @JavascriptInterface public boolean available() { return nfc != null; }
+                  @JavascriptInterface public boolean enabled() { return nfc != null && nfc.isEnabled(); }
+                  @JavascriptInterface public void start() { runOnUiThread(() -> { wantNfc = true; if (resumed) reader(true); }); }
+                  @JavascriptInterface public void stop() { runOnUiThread(() -> { wantNfc = false; reader(false); }); }
+              }
+          }
+          EOF
+
+      - name: Build
+        run: gradle :app:assembleDebug --no-daemon
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: school-gate-debug-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
