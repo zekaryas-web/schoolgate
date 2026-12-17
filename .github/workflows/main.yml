@@ -1,176 +1,145 @@
-name: Build Android APK
+name: Build Parent APK
 
 on:
-  push:
-    branches: [main]
   workflow_dispatch:
 
-permissions:
-  contents: read
+env:
+  APP_URL: ${{ vars.PARENT_URL || 'https://10.36.209.60/school/parent.php' }}
+  # Only for testing with a self-made certificate.
+  CERT_SHA256: ${{ vars.CERT_SHA256 || '' }}
 
 jobs:
   apk:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
-    env:
-      APP_URL: ${{ vars.APP_URL }}
-      APP_ID: com.zekaryas.schoolgate
-      APP_NAME: School Gate
-      KEYSTORE_B64: ${{ secrets.KEYSTORE_BASE64 }}
     steps:
-      - name: Get the code
-        uses: actions/checkout@v4
-
-      - name: Set up Node
-        uses: actions/setup-node@v4
-        with:
-          node-version: 20
-
-      - name: Set up Java 17
-        uses: actions/setup-java@v4
+      - uses: actions/setup-java@v6
         with:
           distribution: temurin
           java-version: '17'
+      - uses: gradle/actions/setup-gradle@v5
+        with:
+          gradle-version: '8.7'
 
       - name: Create the Android project
         run: |
-          set -euo pipefail
-          mkdir -p apk-build/www
-          cd apk-build
+          mkdir -p app/src/main/java/com/schoolgate/parent app/src/main/res/values
 
-          npm init -y > /dev/null
-          npm install @capacitor/core@6 @capacitor/cli@6 @capacitor/android@6
+          cat > settings.gradle <<'EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          rootProject.name = 'SchoolParent'
+          include ':app'
+          EOF
 
-          if [ -n "${APP_URL:-}" ]; then
-            case "$APP_URL" in
-              https://*) ;;
-              *) echo "::error::APP_URL must start with https://"; exit 1 ;;
-            esac
-            echo "Building an app that opens $APP_URL"
-            printf '%s\n' '<!doctype html><meta charset="utf-8"><title>School Gate</title><p>Loading School Gate...</p>' > www/index.html
-            jq -n --arg id "$APP_ID" --arg name "$APP_NAME" --arg url "$APP_URL" \
-              '{appId:$id, appName:$name, webDir:"www", server:{url:$url, cleartext:false, allowNavigation:["*"]}, android:{allowMixedContent:false}}' \
-              > capacitor.config.json
-          else
-            echo "APP_URL is not set. Building an app with automatic local URL discovery and manual fallback."
-            cat > www/index.html <<'HTML'
-          <!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>School Gate</title>
-          <style>body{font:16px/1.5 system-ui,sans-serif;background:#14213d;color:#f1efe6;margin:0;padding:24px;display:grid;place-items:center;min-height:100vh}
-          .box{max-width:420px;width:100%}input,button{font:inherit;width:100%;padding:12px;border-radius:8px;border:0;margin-top:10px;box-sizing:border-box}
-          button{background:#f2b705;color:#14213d;font-weight:700;cursor:pointer}
-          .sec{background:#24355a;color:#f1efe6;font-weight:600}
-          #m{color:#ffd166;min-height:1.5em;margin-top:12px;word-break:break-word}</style></head>
-          <body><div class="box"><h1>School Gate</h1><p id="status">Finding server address...</p>
-          <button id="rescan" class="sec" type="button">Scan Again</button>
-          <form id="f"><p>Or enter your school server address manually (must start with https://):</p>
-          <input id="u" type="url" placeholder="https://10.36.209.60/school/gate.php" required>
-          <button type="submit">Open</button></form><p id="m"></p></div>
-          <script>
-          var k="schoolGateUrl",path="/school/gate.php",subnet="10.36.209.",priorityHost="10.36.209.60";
-          var statusEl=document.getElementById("status"),msgEl=document.getElementById("m");
-
-          function probe(url,ms){
-            return new Promise(function(resolve){
-              var img=new Image(),done=false;
-              var t=setTimeout(function(){if(!done){done=true;img.src="";resolve(false)}},ms);
-              img.onload=function(){if(!done){done=true;clearTimeout(t);resolve(true)}};
-              img.onerror=function(){if(!done){done=true;clearTimeout(t);resolve(true)}};
-              img.src=url+(url.indexOf("?")>-1?"&":"?")+"_t="+Date.now();
-            });
-          }
-
-          async function scanPool(urls,concurrency,ms){
-            var idx=0,found=null;
-            async function worker(){
-              while(!found && idx<urls.length){
-                var candidate=urls[idx++];
-                statusEl.textContent="Checking "+candidate+" ...";
-                if(await probe(candidate,ms)){found=candidate;return}
+          cat > app/build.gradle <<'EOF'
+          plugins { id 'com.android.application' version '8.5.2' }
+          android {
+              namespace 'com.schoolgate.parent'
+              compileSdk 34
+              defaultConfig {
+                  applicationId 'com.schoolgate.parent'
+                  minSdk 24
+                  targetSdk 34
+                  versionCode 1
+                  versionName '1.0'
               }
-            }
-            var workers=[];
-            for(var i=0;i<concurrency;i++)workers.push(worker());
-            await Promise.all(workers);
-            return found;
+              compileOptions {
+                  sourceCompatibility JavaVersion.VERSION_17
+                  targetCompatibility JavaVersion.VERSION_17
+              }
           }
+          EOF
 
-          async function autoDiscover(){
-            msgEl.textContent="";
-            var saved=localStorage.getItem(k);
-            if(saved && saved.indexOf("https://")===0){
-              statusEl.textContent="Checking saved address "+saved+" ...";
-              if(await probe(saved,1200)){location.replace(saved);return}
-            }
+          cat > app/src/main/res/values/config.xml <<EOF
+          <resources>
+              <string name="app_url" translatable="false">${APP_URL}</string>
+              <string name="cert_sha256" translatable="false">${CERT_SHA256}</string>
+          </resources>
+          EOF
 
-            var list=["https://"+priorityHost+path];
-            for(var i=1;i<=254;i++){
-              var ip=subnet+i;
-              if(ip!==priorityHost)list.push("https://"+ip+path);
-            }
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.INTERNET" />
+              <application android:label="School Parent" android:allowBackup="false"
+                  android:theme="@android:style/Theme.Material.Light.NoActionBar">
+                  <activity android:name=".MainActivity" android:exported="true"
+                      android:configChanges="orientation|screenSize|keyboardHidden">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          EOF
 
-            var hit=await scanPool(list,24,700);
-            if(hit){
-              localStorage.setItem(k,hit);
-              location.replace(hit);
-            }else{
-              statusEl.textContent="Could not auto-detect server on "+subnet+"0/24.";
-              msgEl.textContent="Enter the server URL below or tap Scan Again.";
-            }
+          cat > app/src/main/java/com/schoolgate/parent/MainActivity.java <<'EOF'
+          package com.schoolgate.parent;
+
+          import android.app.Activity;
+          import android.app.AlertDialog;
+          import android.net.Uri;
+          import android.net.http.SslCertificate;
+          import android.net.http.SslError;
+          import android.os.Bundle;
+          import android.webkit.*;
+          import java.security.MessageDigest;
+
+          public class MainActivity extends Activity {
+              private WebView web;
+              private Uri home;
+
+              @Override protected void onCreate(Bundle state) {
+                  super.onCreate(state);
+                  home = Uri.parse(getString(R.string.app_url));
+                  web = new WebView(this);
+                  setContentView(web);
+                  web.setWebViewClient(new WebViewClient() {
+                      @Override public boolean shouldOverrideUrlLoading(WebView v, WebResourceRequest r) {
+                          return !ours(r.getUrl());
+                      }
+                      @Override public void onReceivedSslError(WebView v, SslErrorHandler h, SslError e) {
+                          String print = fingerprint(e.getCertificate());
+                          String saved = getString(R.string.cert_sha256).replace(":", "").trim();
+                          if (ours(Uri.parse(e.getUrl())) && !print.isEmpty() && print.equalsIgnoreCase(saved)) {
+                              h.proceed();
+                              return;
+                          }
+                          h.cancel();
+                          new AlertDialog.Builder(MainActivity.this)
+                              .setTitle("Connection not secure")
+                              .setMessage("Please contact the school.\n\nCertificate code:\n" + print)
+                              .setPositiveButton("OK", null).show();
+                      }
+                  });
+                  web.loadUrl(home.toString());
+              }
+
+              private boolean ours(Uri u) {
+                  return "https".equals(u.getScheme()) && home.getHost().equals(u.getHost()) && home.getPort() == u.getPort();
+              }
+
+              private static String fingerprint(SslCertificate c) {
+                  try {
+                      byte[] der = SslCertificate.saveState(c).getByteArray("x509-certificate");
+                      StringBuilder s = new StringBuilder();
+                      for (byte x : MessageDigest.getInstance("SHA-256").digest(der)) s.append(String.format("%02X", x & 0xff));
+                      return s.toString();
+                  } catch (Exception ex) {
+                      return "";
+                  }
+              }
+
+              @Override public void onBackPressed() {
+                  if (web.canGoBack()) web.goBack(); else super.onBackPressed();
+              }
           }
+          EOF
 
-          document.getElementById("rescan").onclick=function(){autoDiscover()};
-          document.getElementById("f").onsubmit=function(e){e.preventDefault();
-            var v=document.getElementById("u").value.trim();
-            if(v.indexOf("https://")!==0){msgEl.textContent="The address must start with https://";return}
-            localStorage.setItem(k,v);location.replace(v)};
+      - name: Build
+        run: gradle :app:assembleDebug --no-daemon
 
-          autoDiscover();
-          </script></body></html>
-          HTML
-            jq -n --arg id "$APP_ID" --arg name "$APP_NAME" \
-              '{appId:$id, appName:$name, webDir:"www", server:{allowNavigation:["*"]}, android:{allowMixedContent:false}}' \
-              > capacitor.config.json
-          fi
-
-          npx cap add android
-
-          # Allow the camera for QR scanning
-          sed -i 's#<application#<uses-permission android:name="android.permission.CAMERA" />\n    <uses-feature android:name="android.hardware.camera" android:required="false" />\n    <application#' android/app/src/main/AndroidManifest.xml
-
-          # A new version number on every build
-          RUN_NUM="${GITHUB_RUN_NUMBER:-1}"
-          sed -i "s/versionCode 1/versionCode ${RUN_NUM}/" android/app/build.gradle
-
-      - name: Build the debug APK
-        working-directory: apk-build/android
-        run: |
-          chmod +x gradlew
-          ./gradlew assembleDebug --no-daemon
-
-      - name: Upload the debug APK
-        uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
-          name: school-gate-debug-apk
-          path: apk-build/android/app/build/outputs/apk/debug/app-debug.apk
-
-      - name: Build the signed release APK
-        if: env.KEYSTORE_B64 != ''
-        working-directory: apk-build/android
-        env:
-          KS_PASS: ${{ secrets.KEYSTORE_PASSWORD }}
-          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
-        run: |
-          ./gradlew assembleRelease --no-daemon
-          printf '%s' "$KEYSTORE_B64" | base64 -d > release.jks
-          BT="$ANDROID_HOME/build-tools/$(ls "$ANDROID_HOME/build-tools" | sort -V | tail -1)"
-          OUT=app/build/outputs/apk/release
-          "$BT/zipalign" -p 4 "$OUT/app-release-unsigned.apk" "$OUT/aligned.apk"
-          "$BT/apksigner" sign --ks release.jks --ks-pass env:KS_PASS --key-pass env:KS_PASS \
-            --ks-key-alias "$KEY_ALIAS" --out "$OUT/school-gate-release.apk" "$OUT/aligned.apk"
-
-      - name: Upload the signed release APK
-        if: env.KEYSTORE_B64 != ''
-        uses: actions/upload-artifact@v4
-        with:
-          name: school-gate-release-apk
-          path: apk-build/android/app/build/outputs/apk/release/school-gate-release.apk
+          name: school-parent-debug-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
