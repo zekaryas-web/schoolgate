@@ -22,6 +22,15 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.7'
+          cache-disabled: false
+
+      - name: Configure Gradle to reduce Maven Central 429 rate limits
+        run: |
+          mkdir -p ~/.gradle
+          cat >> ~/.gradle/gradle.properties <<'EOF'
+          org.gradle.workers.max=2
+          org.gradle.caching=true
+          EOF
 
       - name: Create the Android project
         run: |
@@ -180,7 +189,15 @@ jobs:
           EOF
 
       - name: Build
-        run: gradle :app:assembleDebug --no-daemon
+        run: |
+          for attempt in 1 2 3; do
+            echo "Build attempt $attempt..."
+            if gradle :app:assembleDebug --no-daemon; then
+              exit 0
+            fi
+            sleep $((attempt * 15))
+          done
+          exit 1
 
       - uses: actions/upload-artifact@v4
         with:
