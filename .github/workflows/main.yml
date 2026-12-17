@@ -123,8 +123,7 @@ jobs:
                   web.setWebViewClient(new WebViewClient() {
                       @Override
                       public boolean shouldOverrideUrlLoading(WebView v, WebResourceRequest r) {
-                          Uri target = (r != null) ? r.getUrl() : null;
-                          return !ours(target);
+                          return false;
                       }
 
                       @Override
